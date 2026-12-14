@@ -37,16 +37,24 @@ mvn -B clean package
 echo "==> 3/6  Collecting runtime dependencies"
 mvn -B dependency:copy-dependencies "-DoutputDirectory=target/lib" "-DincludeScope=runtime"
 
-# JavaFX ships per-platform jars; the Windows ones are required or the app dies
-# at startup with "no javafx in java.library.path".
-if ! ls target/lib/javafx-graphics-*-win.jar >/dev/null 2>&1; then
-  echo "     Windows JavaFX jars missing - fetching them explicitly"
-  for m in base graphics controls fxml; do
-    mvn -B -q dependency:copy "-Dartifact=org.openjfx:javafx-$m:17.0.6:jar:win" "-DoutputDirectory=target/lib"
-  done
-  ls target/lib/javafx-graphics-*-win.jar >/dev/null 2>&1 || {
-    echo "ERROR: still no Windows JavaFX jars in target/lib" >&2; exit 1; }
-fi
+# JavaFX ships platform-classified jars and the POM has no os-maven-plugin, so
+# plain resolution yields the empty stub jars. Without the -win ones the app
+# image builds and then dies looking for native libraries.
+FX_VERSION="17.0.6"
+for m in base graphics controls fxml; do
+  jar="javafx-$m-$FX_VERSION-win.jar"
+  dest="target/lib/$jar"
+  [ -f "$dest" ] && { echo "     have $jar"; continue; }
+  url="https://repo1.maven.org/maven2/org/openjfx/javafx-$m/$FX_VERSION/$jar"
+  echo "     fetching $jar"
+  curl -fsSL --retry 4 --retry-delay 3 -o "$dest" "$url" || {
+    echo "ERROR: could not download $url" >&2; exit 1; }
+  size=$(wc -c < "$dest")
+  [ "$size" -gt 10000 ] || { echo "ERROR: $jar is only $size bytes - corrupt download" >&2; exit 1; }
+done
+
+ls target/lib/javafx-graphics-*-win.jar >/dev/null 2>&1 || {
+  echo "ERROR: no Windows JavaFX jars in target/lib" >&2; exit 1; }
 
 echo "==> 4/6  Staging the jpackage input"
 # The thin jar, not the shaded one: shading JavaFX strips the per-platform layout

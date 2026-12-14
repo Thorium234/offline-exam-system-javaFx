@@ -69,9 +69,17 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $node = Select-Xml -Path pom.xml -XPath "/*[local-name()='project']/*[local-name()='version']"
-          if (-not $node) { throw "No <version> element found in pom.xml" }
-          $raw = $node.Node.InnerText.Trim()
+          $raw = $null
+          try {
+            $node = Select-Xml -Path pom.xml -XPath "/*[local-name()='project']/*[local-name()='version']"
+            if ($node) { $raw = $node.Node.InnerText.Trim() }
+          } catch { }
+          if (-not $raw) {
+            # Fallback for an unusual POM shape: first <version> after artifactId.
+            $hit = Select-String -Path pom.xml -Pattern '<version>\s*([^<\s]+)\s*</version>' | Select-Object -First 1
+            if ($hit) { $raw = $hit.Matches[0].Groups[1].Value }
+          }
+          if (-not $raw) { throw "No <version> found in pom.xml" }
           if ($raw -notmatch '^(\d+)\.(\d+)\.(\d+)') {
             throw "pom.xml version '$raw' is not numeric major.minor.patch, which jpackage requires"
           }
@@ -87,33 +95,60 @@ jobs:
       # per-platform jar layout JavaFX needs to find its native libraries, so the
       # launcher fails at startup. maven-shade-plugin leaves the thin jar as
       # target/original-<version>.jar.
+      #
+      # JavaFX also ships platform-classified jars, and the POM has no
+      # os-maven-plugin, so plain dependency resolution yields the empty stub
+      # jars. Without the -win jars the app image builds and then dies looking
+      # for native libraries. They are fetched straight from Maven Central:
+      # passing Maven -Dartifact=... from PowerShell mangles the colons.
       - name: Assemble jpackage input directory
         shell: pwsh
+        env:
+          FX_VERSION: '17.0.6'
         run: |
+          $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path target/lib | Out-Null
-          mvn -B dependency:copy-dependencies "-DoutputDirectory=target/lib" "-DincludeScope=runtime"
 
-          # Maven only resolves the platform-classified JavaFX jars when the OS
-          # profile is detected. If it did not, fetch the win jars explicitly -
-          # without them the app image starts and instantly dies.
-          $missing = Get-ChildItem target/lib -Filter "javafx-graphics-*-win.jar" -ErrorAction SilentlyContinue
-          if (-not $missing) {
-            Write-Host "Windows-classified JavaFX jars missing from target/lib - fetching them"
-            foreach ($m in @('base','graphics','controls','fxml')) {
-              mvn -B -q dependency:copy "-Dartifact=org.openjfx:javafx-$m:$env:JAVAFX_VERSION:jar:win" "-DoutputDirectory=target/lib"
+          Write-Host "Copying resolved runtime dependencies"
+          mvn -B dependency:copy-dependencies "-DoutputDirectory=target/lib" "-DincludeScope=runtime"
+          if ($LASTEXITCODE -ne 0) { throw "dependency:copy-dependencies failed" }
+
+          $base = 'https://repo1.maven.org/maven2/org/openjfx'
+          foreach ($module in @('base','graphics','controls','fxml')) {
+            $jar  = "javafx-$module-$($env:FX_VERSION)-win.jar"
+            $dest = Join-Path 'target/lib' $jar
+            if (Test-Path $dest) { Write-Host "  have $jar"; continue }
+
+            $url = "$base/javafx-$module/$($env:FX_VERSION)/$jar"
+            $ok  = $false
+            for ($attempt = 1; $attempt -le 4; $attempt++) {
+              try {
+                Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing -TimeoutSec 120
+                $ok = $true
+                break
+              } catch {
+                Write-Host "  attempt $attempt for $jar failed: $($_.Exception.Message)"
+                Start-Sleep -Seconds (2 * $attempt)
+              }
             }
-            Get-ChildItem target/lib -Filter "javafx-graphics-*-win.jar" | ForEach-Object { Write-Host "  got $($_.Name)" }
+            if (-not $ok) { throw "Could not download $url" }
+            $size = (Get-Item $dest).Length
+            if ($size -lt 10000) { throw "$jar is only $size bytes - download looks corrupt" }
+            Write-Host "  fetched $jar ($size bytes)"
           }
-          $check = Get-ChildItem target/lib -Filter "javafx-graphics-*-win.jar" -ErrorAction SilentlyContinue
-          if (-not $check) { throw "No Windows JavaFX jars in target/lib - the app image would not start." }
+
+          $natives = Get-ChildItem target/lib -Filter "javafx-graphics-*-win.jar"
+          if (-not $natives) { throw "No Windows JavaFX jars in target/lib - the app image would not start" }
 
           New-Item -ItemType Directory -Force -Path target/jpackage-input | Out-Null
-          Copy-Item "target/original-exam-analysis-$env:APP_VERSION.jar" "target/jpackage-input/exam-analysis-$env:APP_VERSION.jar" -ErrorAction Stop
-          Copy-Item target/lib/*.jar target/jpackage-input/ -ErrorAction Stop
+          $thin = "target/original-exam-analysis-$env:APP_VERSION.jar"
+          if (-not (Test-Path $thin)) { throw "Thin jar $thin not found (was the shade plugin run?)" }
+          Copy-Item $thin "target/jpackage-input/exam-analysis-$env:APP_VERSION.jar"
+          Copy-Item target/lib/*.jar target/jpackage-input/
 
-          $count = (Get-ChildItem target/jpackage-input).Count
+          $count = (Get-ChildItem target/jpackage-input -Filter *.jar).Count
           Write-Host "jpackage input contains $count jars"
-          if ($count -lt 8) { throw "Only $count jars staged - dependency copy did not work." }
+          if ($count -lt 8) { throw "Only $count jars staged - dependency collection did not work" }
 
       # jpackage rejects versions such as 2.1.0-SNAPSHOT or a leading "v";
       # $env:APP_VERSION is numeric-only.
