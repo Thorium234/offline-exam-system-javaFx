@@ -61,10 +61,33 @@ mvn clean package
 mvn javafx:run
 
 # Using the packaged JAR directly
-java -jar target/exam-analysis-2.0.0.jar
+java -jar target/exam-analysis-2.1.0.jar
 ```
 
 The database file `exam_analysis.db` is created automatically in the project root on first launch.
+
+## First Login
+
+A fresh install seeds a single administrator account:
+
+| Username | Temporary password |
+|---|---|
+| `admin` | `admin` |
+
+`admin`/`admin` is a **one-time temporary credential**. At the first successful login the app
+shows a mandatory *Set a new password* step (new password + confirmation, minimum 8 characters,
+hashed with salted PBKDF2) that must be completed before the dashboard opens. The
+`users.must_change_password` flag is set on the seeded account and on any existing `admin` row
+whose stored password still verifies against `admin`; it is cleared once the new password is saved.
+
+## Windows Installer & CI
+
+- `.github/workflows/build.yml` builds and tests on Linux, then builds a Windows app image with
+  `jpackage` and packages it with Inno Setup. Installers are uploaded as workflow artifacts and
+  attached to the GitHub Release for `v*` tags.
+- `installer/exam-system.iss` is the Inno Setup 6 script used by that workflow. It can also be
+  run locally with `ISCC.exe /DAppVersion=2.1.0` after `mvn -B clean package` plus the packaging
+  steps from the workflow.
 
 ## Project Structure
 

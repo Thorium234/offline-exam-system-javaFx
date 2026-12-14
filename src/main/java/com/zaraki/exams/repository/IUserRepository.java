@@ -19,4 +19,6 @@ public interface IUserRepository {
     long resolveUserId(String username);
     /** Updates the password hash and salt for a user. */
     void changePassword(long userId, String newHash, String newSalt);
+    /** Clears the "must change password at next login" flag for a user. */
+    void clearMustChangePassword(long userId);
 }

@@ -260,15 +260,38 @@ public class ExamAnalysisServiceImpl implements IExamAnalysisService {
             rs.close();
             ps.close();
 
-            // Compute effective totals using ranking profile
+            // Ranking inputs are loaded ONCE here; each student's effective total is then
+            // computed in memory (the previous version issued 1-2 queries per student).
+            Map<Long, Double> subjectWeights = Collections.emptyMap();
+            int bestOfN = 0;
+            String method = null;
+            if (activeProfile != null) {
+                method = activeProfile.getRankingMethod();
+                if (RankingProfile.METHOD_WEIGHTED_SUBJECTS.equals(method)) {
+                    subjectWeights = loadSubjectWeights(activeProfile.getId());
+                } else if (RankingProfile.METHOD_BEST_OF_N.equals(method)) {
+                    bestOfN = activeProfile.getBestOfN();
+                }
+            }
+            Map<Long, StudentMarks> marksByStudent = activeProfile == null
+                ? Collections.emptyMap()
+                : loadStudentMarks(examId);
+
             List<StudentResult> all = new ArrayList<>();
             List<Double> effectiveTotals = new ArrayList<>();
             for (RawStudent raw : rawStudents) {
                 double effectiveTotal;
-                if (activeProfile != null) {
-                    effectiveTotal = computeWeightedTotal(raw.id(), examId, activeProfile);
-                } else {
+                if (activeProfile == null) {
                     effectiveTotal = raw.rawTotalPoints();
+                } else {
+                    StudentMarks marks = marksByStudent.getOrDefault(raw.id(), StudentMarks.EMPTY);
+                    effectiveTotal = switch (method) {
+                        case RankingProfile.METHOD_WEIGHTED_SUBJECTS -> subjectWeights.isEmpty()
+                            ? marks.simpleTotal
+                            : marks.weightedTotal(subjectWeights);
+                        case RankingProfile.METHOD_BEST_OF_N -> marks.bestOfNTotal(bestOfN);
+                        default -> marks.simpleTotal;
+                    };
                 }
                 effectiveTotals.add(effectiveTotal);
                 all.add(new StudentResult(
@@ -325,6 +348,77 @@ public class ExamAnalysisServiceImpl implements IExamAnalysisService {
             return updated;
         } catch (SQLException e) {
             throw new RuntimeException("Failed to compute class rankings", e);
+        }
+    }
+
+    /**
+     * Loads a ranking profile's subject weights once (empty when none configured).
+     */
+    private Map<Long, Double> loadSubjectWeights(Long profileId) {
+        if (profileId == null) return Collections.emptyMap();
+        List<RankingProfileWeight> weights = rankingProfileRepo.findWeights(profileId);
+        Map<Long, Double> map = new HashMap<>();
+        for (RankingProfileWeight w : weights) {
+            map.put(w.getSubjectId(), w.getWeight());
+        }
+        return map;
+    }
+
+    /**
+     * Loads every present mark of an exam once, grouped by student, for in-memory ranking.
+     */
+    private Map<Long, StudentMarks> loadStudentMarks(long examId) {
+        String sql = "SELECT student_id, subject_id, points_achieved FROM marks "
+            + "WHERE exam_id = ? AND (status IS NULL OR status = 'P')";
+        Map<Long, StudentMarks> byStudent = new HashMap<>();
+        try (Connection conn = db.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setLong(1, examId);
+            ResultSet rs = ps.executeQuery();
+            while (rs.next()) {
+                long studentId = rs.getLong("student_id");
+                long subjectId = rs.getLong("subject_id");
+                int points = rs.getInt("points_achieved"); // SQL NULL becomes 0, as before
+                boolean present = !rs.wasNull();
+                if (!present) points = 0;
+                byStudent.computeIfAbsent(studentId, k -> new StudentMarks())
+                    .add(subjectId, points, present);
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to load marks for ranking", e);
+        }
+        return byStudent;
+    }
+
+    /** In-memory view of one student's marked subjects for the ranked exam. */
+    private static final class StudentMarks {
+        static final StudentMarks EMPTY = new StudentMarks();
+        private final Map<Long, Integer> pointsBySubject = new HashMap<>();
+        private final List<Integer> presentPoints = new ArrayList<>();
+        private int simpleTotal;
+
+        void add(long subjectId, int points, boolean present) {
+            pointsBySubject.put(subjectId, points);
+            simpleTotal += points;
+            if (present) presentPoints.add(points);
+        }
+
+        double weightedTotal(Map<Long, Double> weights) {
+            double total = 0;
+            for (Map.Entry<Long, Integer> entry : pointsBySubject.entrySet()) {
+                double weight = weights.getOrDefault(entry.getKey(), 1.0);
+                total += entry.getValue() * weight;
+            }
+            return Math.round(total * 10.0) / 10.0;
+        }
+
+        double bestOfNTotal(int n) {
+            if (n <= 0) return simpleTotal;
+            List<Integer> sorted = new ArrayList<>(presentPoints);
+            sorted.sort(Collections.reverseOrder());
+            int total = 0;
+            for (int i = 0; i < Math.min(n, sorted.size()); i++) total += sorted.get(i);
+            return total;
         }
     }
 

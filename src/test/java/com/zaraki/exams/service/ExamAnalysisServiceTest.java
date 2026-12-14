@@ -3,8 +3,11 @@ package com.zaraki.exams.service;
 import com.zaraki.exams.DatabaseTestBase;
 import com.zaraki.exams.model.GradingSystem;
 import com.zaraki.exams.model.GradingSystemEntry;
+import com.zaraki.exams.model.RankingProfile;
+import com.zaraki.exams.model.RankingProfileWeight;
 import com.zaraki.exams.repository.GradingSystemRepositoryImpl;
 import com.zaraki.exams.repository.IGradingSystemRepository;
+import com.zaraki.exams.repository.RankingProfileRepositoryImpl;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -116,6 +119,63 @@ class ExamAnalysisServiceTest extends DatabaseTestBase {
         assertEquals(3, rankings.size());
         assertEquals(rankings.get(0).classRank(), rankings.get(1).classRank());
         assertTrue(rankings.get(2).classRank() > rankings.get(0).classRank());
+    }
+
+    @Test
+    void computeClassRankings_appliesWeightedSubjectProfile() {
+        RankingProfileRepositoryImpl repo = new RankingProfileRepositoryImpl();
+        long math = insertSubject("MATH", "Mathematics", "Mathematics", "Compulsory");
+        long eng = insertSubject("ENG", "English", "Languages", "Compulsory");
+        long exam = insertExam("2026", "Term 1", "End Term");
+        long alice = insertStudent("1001", "Alice", 1, "East");
+        long bob = insertStudent("1002", "Bob", 1, "East");
+        insertExamSubject(exam, math, 100);
+        insertExamSubject(exam, eng, 100);
+        insertMark(exam, alice, math, 90, "A", 12);
+        insertMark(exam, alice, eng, 50, "C", 6);
+        insertMark(exam, bob, math, 60, "B", 9);
+        insertMark(exam, bob, eng, 80, "A", 12);
+        insertGradeScale(null, 80, 100, "A", 12, "Excellent");
+        insertGradeScale(null, 0, 79, "C", 6, "Average");
+
+        long profile = repo.insertProfile(
+            new RankingProfile("Maths heavy", "weights maths x2", RankingProfile.METHOD_WEIGHTED_SUBJECTS, 0, true));
+        repo.insertWeight(new RankingProfileWeight(profile, math, 2.0));
+        repo.insertWeight(new RankingProfileWeight(profile, eng, 1.0));
+
+        var rankings = service.computeClassRankings(exam);
+        assertEquals(2, rankings.size());
+        // Alice: 12*2 + 6*1 = 30, Bob: 9*2 + 12*1 = 30 -> tie, dense rank 1 for both
+        assertEquals(30, rankings.get(0).totalPoints());
+        assertEquals(rankings.get(0).classRank(), rankings.get(1).classRank());
+    }
+
+    @Test
+    void computeClassRankings_appliesBestOfNProfile() {
+        RankingProfileRepositoryImpl repo = new RankingProfileRepositoryImpl();
+        long math = insertSubject("MATH", "Mathematics", "Mathematics", "Compulsory");
+        long eng = insertSubject("ENG", "English", "Languages", "Compulsory");
+        long exam = insertExam("2026", "Term 1", "End Term");
+        long alice = insertStudent("1001", "Alice", 1, "East");
+        long bob = insertStudent("1002", "Bob", 1, "East");
+        insertExamSubject(exam, math, 100);
+        insertExamSubject(exam, eng, 100);
+        insertMark(exam, alice, math, 90, "A", 12);
+        insertMark(exam, alice, eng, 50, "C", 6);
+        insertMark(exam, bob, math, 70, "B", 10);
+        insertMark(exam, bob, eng, 80, "A", 11);
+        insertGradeScale(null, 80, 100, "A", 12, "Excellent");
+        insertGradeScale(null, 0, 79, "C", 6, "Average");
+
+        repo.insertProfile(
+            new RankingProfile("Best 1", "best one subject", RankingProfile.METHOD_BEST_OF_N, 1, true));
+
+        var rankings = service.computeClassRankings(exam);
+        assertEquals(2, rankings.size());
+        // Best-of-1: Alice 12, Bob 11 -> Alice ranks first
+        assertEquals(alice, rankings.get(0).studentId());
+        assertEquals(12, rankings.get(0).totalPoints());
+        assertEquals(11, rankings.get(1).totalPoints());
     }
 
     @Test

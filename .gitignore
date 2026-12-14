@@ -41,9 +41,13 @@ Thumbs.db
 *.db-wal
 
 # Logs
-*.log
-*.log.lck
+*.log*
+
+# Review / scratch notes
+REPORT.md
 REPORT.MD
+todo.txt
+analyse.txt
 
 # Maven shade plugin artifact
 dependency-reduced-pom.xml

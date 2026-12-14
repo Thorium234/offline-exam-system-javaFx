@@ -258,6 +258,8 @@ public class DatabaseEngine {
                 );
             """);
 
+            try { stmt.execute("ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0"); } catch (SQLException ignored) {}
+
             boolean adminExists;
             try (var rs = stmt.executeQuery("SELECT COUNT(*) FROM users WHERE username='admin'")) {
                 adminExists = rs.next() && rs.getInt(1) > 0;
@@ -268,7 +270,8 @@ public class DatabaseEngine {
                 String salt = PasswordUtils.generateSalt();
                 String hash = PasswordUtils.hashPassword("admin", salt);
                 try (var ups = conn.prepareStatement(
-                        "INSERT OR IGNORE INTO users (username, password_hash, salt, full_name, role) VALUES (?,?,?,?,?)")) {
+                        "INSERT OR IGNORE INTO users (username, password_hash, salt, full_name, role, must_change_password) "
+                            + "VALUES (?,?,?,?,?,1)")) {
                     ups.setString(1, "admin");
                     ups.setString(2, hash);
                     ups.setString(3, salt);
@@ -278,6 +281,9 @@ public class DatabaseEngine {
                     LoggerUtil.info("Admin user seeded (rows affected: " + rows + ")");
                 }
             }
+
+            // Existing installs still on the default credential must also be forced to change it.
+            forceAdminPasswordChangeIfDefault(conn);
 
             stmt.execute("""
                 CREATE TABLE IF NOT EXISTS marks (
@@ -373,6 +379,38 @@ public class DatabaseEngine {
                 );
                 CREATE INDEX IF NOT EXISTS idx_rpw_profile ON ranking_profile_weights(profile_id);
             """);
+        }
+    }
+
+    /**
+     * Sets {@code must_change_password} on the admin row when its stored password still
+     * verifies against the seeded default "admin".
+     */
+    private void forceAdminPasswordChangeIfDefault(Connection conn) {
+        long adminId = -1;
+        String hash = null;
+        String salt = null;
+        try (var ps = conn.prepareStatement(
+                "SELECT id, password_hash, salt FROM users WHERE username = 'admin' AND must_change_password = 0")) {
+            ResultSet rs = ps.executeQuery();
+            if (rs.next()) {
+                adminId = rs.getLong("id");
+                hash = rs.getString("password_hash");
+                salt = rs.getString("salt");
+            }
+            rs.close();
+        } catch (SQLException e) {
+            LoggerUtil.warn("Could not inspect admin password state: " + e.getMessage());
+            return;
+        }
+        if (adminId < 0 || hash == null || salt == null) return;
+        if (!PasswordUtils.verify("admin", salt, hash)) return;
+        try (var ps = conn.prepareStatement("UPDATE users SET must_change_password = 1 WHERE id = ?")) {
+            ps.setLong(1, adminId);
+            ps.executeUpdate();
+            LoggerUtil.warn("Admin account still uses the default password - change will be forced at next login");
+        } catch (SQLException e) {
+            LoggerUtil.warn("Could not flag admin password change: " + e.getMessage());
         }
     }
 

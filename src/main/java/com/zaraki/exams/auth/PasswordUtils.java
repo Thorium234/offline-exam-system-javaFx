@@ -34,7 +34,16 @@ public class PasswordUtils {
     }
 
     public static boolean verify(String password, String salt, String storedHash) {
-        boolean result = hashPassword(password, salt).equals(storedHash);
+        if (storedHash == null) return false;
+        byte[] computed = Base64.getDecoder().decode(hashPassword(password, salt));
+        byte[] stored;
+        try {
+            stored = Base64.getDecoder().decode(storedHash);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        // Constant-time comparison over the decoded bytes (never String.equals).
+        boolean result = java.security.MessageDigest.isEqual(computed, stored);
         if (!result) {
             LoggerUtil.warn("Password verification FAILED for user");
         } else {

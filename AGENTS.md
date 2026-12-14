@@ -26,10 +26,10 @@ mvn javafx:run
 # Run the fat JAR directly
 java -jar target/exam-analysis-2.1.0.jar
 
-# Checkstyle (warnings only, doesn't fail build)
+# Checkstyle (bound to verify; fails the build on violations)
 mvn checkstyle:check
 
-# SpotBugs (doesn't fail build)
+# SpotBugs (bound to verify; fails the build on High-threshold bugs)
 mvn spotbugs:check
 ```
 
@@ -131,7 +131,7 @@ All tables auto-created with `CREATE TABLE IF NOT EXISTS`. Migrations via `ALTER
 
 | Table | Key Columns | Notes |
 |---|---|---|
-| `users` | id, username, password_hash, salt, full_name, role | Admin seeded at startup; password force-reset if doesn't match "admin" |
+| `users` | id, username, password_hash, salt, full_name, role, must_change_password(0/1) | Admin seeded at startup with temporary password `admin`; `must_change_password=1` forces a new password at first login |
 | `students` | id, admission_number UNIQUE, full_name, form(1-4), stream, deallocated(0/1), photo BLOB | photo via `rs.getBytes()` NOT `getBlob()` |
 | `subjects` | id, subject_code UNIQUE, subject_name, department, grouping(Compulsory/Elective) | |
 | `exams` | id, academic_year, term(Term1/2/3), exam_series, released(0/1), released_by, released_at | |
@@ -233,6 +233,6 @@ After release, marks become read-only for teachers. Admin can release/unrelease.
 - **Statement pointer closed errors**: When using multiple `PreparedStatement`s from the same connection simultaneously, ensure inner `ResultSet`s are closed before the outer PreparedStatement is reused.
 - **Query parameters use `ps.setObject()` for nullable ints**: See `MarksRepositoryImpl.java:47` — `ps.setObject(6, mark.getPointsAchieved() > 0 ? mark.getPointsAchieved() : null)`.
 - **Deviation field**: Uses `ps.setObject(10, mark.getDeviation(), java.sql.Types.REAL)` — not `ps.setDouble()` — to allow null.
-- **`exam_analysis.db` in `.gitignore`**: Database file is never committed. Fresh installs start with admin/admin login (seeded by DatabaseEngine DDL).
-- **Checkstyle runs at `verify` phase only**: `mvn verify` will run checkstyle + spotbugs but won't fail on violations (`failsOnError=false`).
+- **`exam_analysis.db` in `.gitignore`**: Database file is never committed. Fresh installs start with the temporary `admin`/`admin` credential (seeded by DatabaseEngine DDL), and a mandatory password change is enforced at first login via `users.must_change_password`.
+- **Checkstyle/SpotBugs are bound to the `verify` phase and DO fail the build**: `pom.xml` sets `failsOnError=true` (checkstyle) and `failOnError=true` (spotbugs), so `mvn verify` fails on violations. `mvn package` and `mvn test` do **not** run them, which is why CI packages without hitting them.
 - **The `teacher_dashboard` form** is separate from the main admin dashboard — teachers get a filtered view.

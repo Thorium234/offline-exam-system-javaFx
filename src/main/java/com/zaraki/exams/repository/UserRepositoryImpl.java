@@ -101,4 +101,15 @@ public class UserRepositoryImpl implements IUserRepository {
             throw new RuntimeException(e);
         }
     }
+
+    @Override
+    public void clearMustChangePassword(long userId) {
+        try (PreparedStatement ps = db.getConnection().prepareStatement(
+                 "UPDATE users SET must_change_password = 0 WHERE id = ?")) {
+            ps.setLong(1, userId);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new RuntimeException(e);
+        }
+    }
 }
