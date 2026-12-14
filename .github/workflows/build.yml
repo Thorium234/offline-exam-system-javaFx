@@ -6,8 +6,20 @@ on:
     tags: [ 'v*' ]
   workflow_dispatch:
 
+# Every push to main publishes a downloadable installer to the "Latest build"
+# release, so a ready-to-run .exe always exists on the Releases page.
+# Pushing a v* tag publishes a proper versioned release instead.
+
 permissions:
   contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  JAVAFX_VERSION: '17.0.6'
+  FX_MODULES: base,graphics,controls,fxml
 
 jobs:
   build:
@@ -17,14 +29,14 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
           cache: maven
 
       # Tests must run: no -DskipTests here.
-      - name: Build with Maven
+      - name: Build and test with Maven
         run: mvn -B clean package
 
       - name: Upload shaded jar
@@ -42,38 +54,69 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Set up JDK 17 (x64)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
           architecture: x64
           cache: maven
 
+      # Reads <version> straight out of pom.xml. The previous step used
+      # `mvn help:evaluate -DforceStdout`, which exits 1 on the Windows runner
+      # as soon as Maven writes anything else to stdout, killing the job before
+      # jpackage or Inno Setup ever ran. Parsing the POM cannot do that.
       - name: Derive numeric app version
         shell: pwsh
         run: |
-          $version = (mvn -q -B help:evaluate -Dexpression=project.version -DforceStdout).Trim()
-          if ($version -match '^(\d+\.\d+\.\d+)') { $version = $Matches[1] }
+          $ErrorActionPreference = 'Stop'
+          $node = Select-Xml -Path pom.xml -XPath "/*[local-name()='project']/*[local-name()='version']"
+          if (-not $node) { throw "No <version> element found in pom.xml" }
+          $raw = $node.Node.InnerText.Trim()
+          if ($raw -notmatch '^(\d+)\.(\d+)\.(\d+)') {
+            throw "pom.xml version '$raw' is not numeric major.minor.patch, which jpackage requires"
+          }
+          $version = "{0}.{1}.{2}" -f $Matches[1], $Matches[2], $Matches[3]
           "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "App version: $version"
+          Write-Host "App version: $version (from pom.xml '$raw')"
 
       - name: Build application
         run: mvn -B clean package
 
-      # jpackage input must contain the THIN application jar plus every runtime dependency.
-      # The shaded fat jar is NOT used: shading JavaFX strips/merges the per-platform jar
-      # layout that JavaFX needs to locate its native libraries, which breaks the launcher.
-      # maven-shade-plugin leaves the thin jar as target/original-*.jar.
+      # jpackage input must contain the THIN application jar plus every runtime
+      # dependency. The shaded fat jar is NOT used: shading JavaFX strips the
+      # per-platform jar layout JavaFX needs to find its native libraries, so the
+      # launcher fails at startup. maven-shade-plugin leaves the thin jar as
+      # target/original-<version>.jar.
       - name: Assemble jpackage input directory
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force -Path target/lib | Out-Null
           mvn -B dependency:copy-dependencies "-DoutputDirectory=target/lib" "-DincludeScope=runtime"
-          New-Item -ItemType Directory -Force -Path target/jpackage-input | Out-Null
-          Copy-Item "target/original-exam-analysis-$env:APP_VERSION.jar" "target/jpackage-input/exam-analysis-$env:APP_VERSION.jar"
-          Copy-Item target/lib/*.jar target/jpackage-input/
-          Get-ChildItem target/jpackage-input | Select-Object Name
 
-      # jpackage rejects versions such as 2.1.0-SNAPSHOT or a leading "v"; $env:APP_VERSION is numeric-only.
+          # Maven only resolves the platform-classified JavaFX jars when the OS
+          # profile is detected. If it did not, fetch the win jars explicitly -
+          # without them the app image starts and instantly dies.
+          $missing = Get-ChildItem target/lib -Filter "javafx-graphics-*-win.jar" -ErrorAction SilentlyContinue
+          if (-not $missing) {
+            Write-Host "Windows-classified JavaFX jars missing from target/lib - fetching them"
+            foreach ($m in @('base','graphics','controls','fxml')) {
+              mvn -B -q dependency:copy "-Dartifact=org.openjfx:javafx-$m:$env:JAVAFX_VERSION:jar:win" "-DoutputDirectory=target/lib"
+            }
+            Get-ChildItem target/lib -Filter "javafx-graphics-*-win.jar" | ForEach-Object { Write-Host "  got $($_.Name)" }
+          }
+          $check = Get-ChildItem target/lib -Filter "javafx-graphics-*-win.jar" -ErrorAction SilentlyContinue
+          if (-not $check) { throw "No Windows JavaFX jars in target/lib - the app image would not start." }
+
+          New-Item -ItemType Directory -Force -Path target/jpackage-input | Out-Null
+          Copy-Item "target/original-exam-analysis-$env:APP_VERSION.jar" "target/jpackage-input/exam-analysis-$env:APP_VERSION.jar" -ErrorAction Stop
+          Copy-Item target/lib/*.jar target/jpackage-input/ -ErrorAction Stop
+
+          $count = (Get-ChildItem target/jpackage-input).Count
+          Write-Host "jpackage input contains $count jars"
+          if ($count -lt 8) { throw "Only $count jars staged - dependency copy did not work." }
+
+      # jpackage rejects versions such as 2.1.0-SNAPSHOT or a leading "v";
+      # $env:APP_VERSION is numeric-only.
       - name: Build Windows app image with jpackage
         shell: pwsh
         run: |
@@ -84,6 +127,18 @@ jobs:
             --main-jar "exam-analysis-$env:APP_VERSION.jar" `
             --main-class com.zaraki.exams.Launcher `
             --dest target/dist
+          if ($LASTEXITCODE -ne 0) { throw "jpackage failed with exit code $LASTEXITCODE" }
+          if (-not (Test-Path "target/dist/Thorium Exam Analysis/Thorium Exam Analysis.exe")) {
+            throw "jpackage produced no launcher exe"
+          }
+
+      - name: Smoke test the app image launcher exists
+        shell: pwsh
+        run: |
+          $exe = "target/dist/Thorium Exam Analysis/Thorium Exam Analysis.exe"
+          $size = (Get-Item $exe).Length
+          Write-Host "$exe ($size bytes)"
+          Get-ChildItem "target/dist/Thorium Exam Analysis" | Select-Object Name, Length
 
       - name: Install Inno Setup
         shell: pwsh
@@ -93,6 +148,7 @@ jobs:
             choco install innosetup -y --no-progress
           }
           if (-not (Test-Path $iscc)) { throw "ISCC.exe not found at $iscc" }
+          & $iscc /? | Select-Object -First 1
 
       - name: Compile installer
         shell: pwsh
@@ -100,8 +156,11 @@ jobs:
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           & $iscc "/DAppVersion=$env:APP_VERSION" "/DInputDir=$PWD\target\dist\Thorium Exam Analysis" "installer\exam-system.iss"
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          $exe = Get-ChildItem target/installer -Filter *.exe
+          if (-not $exe) { throw "No installer exe produced" }
+          $exe | ForEach-Object { Write-Host "Built $($_.Name) ($($_.Length) bytes)" }
 
-      - name: Upload installer
+      - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows-installer
@@ -114,11 +173,37 @@ jobs:
           name: exam-analysis-jar
           path: release-assets
 
-      - name: Create or update GitHub Release
+      # Tag push: versioned release.
+      - name: Publish versioned release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            target/installer/*.exe
+            release-assets/*.jar
+
+      # Plain push to main: rolling "Latest build" release, so the newest
+      # installer is always downloadable without logging in.
+      - name: Publish latest build release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-build
+          name: Latest build
+          body: |
+            Automatic build of `main`.
+
+            - Commit: `${{ github.sha }}`
+            - Version: ${{ env.APP_VERSION }}
+            - Built: ${{ github.event.head_commit.timestamp }}
+
+            Download **ThoriumExamAnalysis-${{ env.APP_VERSION }}-setup.exe** below and run it.
+          prerelease: false
+          make_latest: true
+          generate_release_notes: false
+          fail_on_unmatched_files: true
           files: |
             target/installer/*.exe
             release-assets/*.jar
